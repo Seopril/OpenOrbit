@@ -69,11 +69,12 @@ jobs:
 
       - name: Checkout upstream baseline
         if: steps.changes.outputs.upstream_changed == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ env.UPSTREAM_REF }}
-          path: ${{ runner.temp }}/upstream
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          # actions/checkout rejects paths outside the workspace, so clone directly.
+          rm -rf "${RUNNER_TEMP}/upstream"
+          git clone --depth 1 --branch "${UPSTREAM_REF}" "https://github.com/${UPSTREAM_REPO}.git" "${RUNNER_TEMP}/upstream"
 
       - name: Set up Node.js (upstream)
         if: steps.changes.outputs.upstream_changed == 'true'
@@ -133,11 +134,43 @@ jobs:
       - name: Merge upstream
         if: steps.changes.outputs.upstream_changed == 'true'
         run: |
-          git merge upstream/main --no-edit --allow-unrelated-histories || {
-            echo "::warning::Merge conflict detected — aborting sync."
+          if git merge upstream/main --no-edit --allow-unrelated-histories; then
+            exit 0
+          fi
+
+          # The fork intentionally diverges from upstream: it rewrites README.md
+          # and deletes files upstream still edits. Resolve those deterministically;
+          # fail closed on anything else so a human can sync manually.
+          conflicts="$(git diff --name-only --diff-filter=U)"
+          if [[ -z "${conflicts}" ]]; then
+            echo "::error::Merge failed but reported no unmerged paths."
             git merge --abort || true
             exit 1
-          }
+          fi
+
+          unresolvable=0
+          while IFS= read -r file; do
+            if ! git cat-file -e "HEAD:${file}" 2>/dev/null; then
+              echo "Keeping fork-side deletion of ${file}"
+              git rm -q -- "${file}"
+            elif [[ "${file}" == "README.md" ]]; then
+              echo "Keeping fork version of README.md"
+              git checkout --ours -- "${file}"
+              git add -- "${file}"
+            else
+              echo "::error::Unresolved merge conflict: ${file}"
+              unresolvable=1
+            fi
+          done <<< "${conflicts}"
+
+          if [[ "${unresolvable}" -eq 1 ]]; then
+            echo "::warning::Merge conflict detected, aborting sync."
+            git merge --abort || true
+            exit 1
+          fi
+
+          git commit --no-edit
+          echo "Merge completed with automatic conflict resolution."
 
       - name: Run remove-decorators script
         if: steps.changes.outputs.upstream_changed == 'true'
