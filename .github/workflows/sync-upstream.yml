@@ -13,11 +13,16 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  NODE_VERSION: "26"
+  UPSTREAM_REPO: bookorbit/bookorbit
+  UPSTREAM_REF: main
+
 jobs:
   sync:
     name: Sync Upstream
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,7 +36,7 @@ jobs:
 
       - name: Add upstream remote
         run: |
-          git remote add upstream https://github.com/bookorbit/bookorbit.git || true
+          git remote add upstream "https://github.com/${{ env.UPSTREAM_REPO }}.git" || true
           git fetch upstream --tags --quiet
 
       - name: Resolve sync branch
@@ -61,6 +66,60 @@ jobs:
           echo "upstream_head=${upstream_head}" >> "$GITHUB_OUTPUT"
           echo "upstream_count=$(git rev-list --count "${sync_head}..${upstream_head}")" >> "$GITHUB_OUTPUT"
           echo "Found ${{ steps.changes.outputs.upstream_count }} new commit(s) on upstream/main."
+
+      - name: Checkout upstream baseline
+        if: steps.changes.outputs.upstream_changed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: ${{ runner.temp }}/upstream
+
+      - name: Set up Node.js (upstream)
+        if: steps.changes.outputs.upstream_changed == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pnpm (upstream)
+        if: steps.changes.outputs.upstream_changed == 'true'
+        id: upstream-pnpm
+        run: |
+          cd "${RUNNER_TEMP}/upstream"
+          package_manager="$(node -p 'require("./package.json").packageManager ?? ""')"
+          if [[ -n "${package_manager}" ]]; then
+            npm install --global "${package_manager}"
+          else
+            npm install --global pnpm
+          fi
+          echo "version=$(pnpm --version)" >> "$GITHUB_OUTPUT"
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store (upstream)
+        if: steps.changes.outputs.upstream_changed == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.upstream-pnpm.outputs.path }}
+          key: ${{ runner.os }}-pnpm-${{ steps.upstream-pnpm.outputs.version }}-store-${{ hashFiles(format('{0}/upstream/pnpm-lock.yaml', runner.temp)) }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-${{ steps.upstream-pnpm.outputs.version }}-store-
+
+      - name: Install dependencies (upstream)
+        if: steps.changes.outputs.upstream_changed == 'true'
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: |
+          cd "${RUNNER_TEMP}/upstream"
+          pnpm install --frozen-lockfile
+
+      - name: Run upstream baseline tests
+        if: steps.changes.outputs.upstream_changed == 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/sync-tests"
+          cd "${RUNNER_TEMP}/upstream"
+          pnpm --filter server exec vitest --run --reporter=junit --outputFile.junit="${RUNNER_TEMP}/sync-tests/upstream-server.xml" || true
+          pnpm --filter @bookorbit/types build || true
+          pnpm --filter client exec vitest --run --reporter=junit --outputFile="${RUNNER_TEMP}/sync-tests/upstream-client.xml" || true
 
       - name: Create sync branch
         if: steps.changes.outputs.upstream_changed == 'true'
@@ -92,6 +151,83 @@ jobs:
             git commit -m "chore: remove @RequireAppAttest decorators after upstream sync"
           fi
 
+      - name: Set up Node.js and pnpm (fork)
+        if: steps.changes.outputs.upstream_changed == 'true'
+        uses: ./.github/actions/setup-node-pnpm
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          prefetch: "true"
+
+      - name: Run fork tests
+        if: steps.changes.outputs.upstream_changed == 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/sync-tests"
+          pnpm --filter server exec vitest --run --reporter=junit --outputFile.junit="${RUNNER_TEMP}/sync-tests/fork-server.xml" || true
+          pnpm --filter @bookorbit/types build || true
+          pnpm --filter client exec vitest --run --reporter=junit --outputFile="${RUNNER_TEMP}/sync-tests/fork-client.xml" || true
+
+      - name: Compare failures against upstream baseline
+        if: steps.changes.outputs.upstream_changed == 'true'
+        id: compare
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          test_dir = os.path.join(os.environ["RUNNER_TEMP"], "sync-tests")
+
+          def load(label, path):
+              if not os.path.isfile(path):
+                  print(f"::error::{label} junit results missing: {path}")
+                  sys.exit(1)
+              failed = set()
+              total = 0
+              for testcase in ET.parse(path).getroot().iter("testcase"):
+                  total += 1
+                  if testcase.find("failure") is not None or testcase.find("error") is not None:
+                      failed.add(f"{testcase.get('classname', '')}::{testcase.get('name', '')}")
+              return failed, total
+
+          upstream_server, upstream_server_total = load("upstream server", os.path.join(test_dir, "upstream-server.xml"))
+          upstream_client, upstream_client_total = load("upstream client", os.path.join(test_dir, "upstream-client.xml"))
+          fork_server, fork_server_total = load("fork server", os.path.join(test_dir, "fork-server.xml"))
+          fork_client, fork_client_total = load("fork client", os.path.join(test_dir, "fork-client.xml"))
+
+          upstream_failures = upstream_server | upstream_client
+          fork_failures = fork_server | fork_client
+          new_failures = sorted(fork_failures - upstream_failures)
+          resolved = sorted(upstream_failures - fork_failures)
+
+          lines = [
+              "### Test parity check",
+              "",
+              f"- Upstream baseline: {len(upstream_failures)} failure(s) across {upstream_server_total + upstream_client_total} tests",
+              f"- Post-sync fork: {len(fork_failures)} failure(s) across {fork_server_total + fork_client_total} tests",
+          ]
+          if new_failures:
+              lines.append(f"- {len(new_failures)} failure(s) NOT present in the upstream baseline:")
+              lines.extend(f"  - {name}" for name in new_failures)
+          else:
+              lines.append("- No new failures compared to the upstream baseline.")
+          if resolved:
+              lines.append(f"- {len(resolved)} upstream failure(s) do not occur in the fork.")
+
+          summary = "\n".join(lines)
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
+              handle.write(summary + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write(f"upstream_failures={len(upstream_failures)}\n")
+              handle.write(f"fork_failures={len(fork_failures)}\n")
+              handle.write(f"new_failures={len(new_failures)}\n")
+
+          if new_failures:
+              print("::error::Post-sync test failures diverge from the upstream baseline.")
+              sys.exit(1)
+          PY
+
       - name: Push sync branch
         if: steps.changes.outputs.upstream_changed == 'true'
         run: |
@@ -109,16 +245,21 @@ jobs:
 
           pr_title="sync: merge upstream/main (${upstream_count} commit${upstream_count > 1 && 's' || ''})"
           pr_body="$(cat <<EOF
-Auto-sync of upstream/main from https://github.com/bookorbit/bookorbit.git
+          Auto-sync of upstream/main from https://github.com/${{ env.UPSTREAM_REPO }}.git
 
-**${upstream_count} new commit${upstream_count > 1 && 's' || ''}** since last sync.
+          **${upstream_count} new commit${upstream_count > 1 && 's' || ''}** since last sync.
 
-\`\`\`
-$(git log --oneline --no-merges "${{ steps.branch.outputs.sync_branch }}~${upstream_count}..${{ steps.changes.outputs.upstream_head }}" 2>/dev/null || git log --oneline -"${upstream_count}" upstream/main)
-\`\`\`
+          ### Test parity
 
-> This PR was created automatically by the Sync Upstream workflow.
-EOF
+          - Upstream baseline failures: ${{ steps.compare.outputs.upstream_failures }}
+          - Post-sync fork failures: ${{ steps.compare.outputs.fork_failures }} (no new failures vs the upstream baseline)
+
+          \`\`\`
+          $(git log --oneline --no-merges "${{ steps.branch.outputs.sync_branch }}~${upstream_count}..${{ steps.changes.outputs.upstream_head }}" 2>/dev/null || git log --oneline -"${upstream_count}" upstream/main)
+          \`\`\`
+
+          > This PR was created automatically by the Sync Upstream workflow.
+          EOF
           )"
 
           existing_pr="$(gh pr list \
